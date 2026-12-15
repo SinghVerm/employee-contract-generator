@@ -221,16 +221,24 @@ def insert_signature(doc, signature_png: bytes | None, signed_on: date | None):
         doc.add_paragraph().add_run().add_picture(BytesIO(signature_png), width=Inches(2.2))
     if signature_png and signed_on:
         doc.add_paragraph("Employee declaration: I have read and accept this employment contract.")
-        timestamp = datetime.now(PERTH).strftime("%d/%m/%Y at %I:%M %p AWST")
-        doc.add_paragraph(f"Employee signature submitted on {timestamp}.")
+        if not inserted:
+            doc.add_paragraph(f"Date signed: {display_date(signed_on)}")
 
 
 def build_contract(employee: dict, company: dict, details: dict,
                    signed_png: bytes | None = None, signed_on: date | None = None) -> bytes:
     doc = Document(str(TEMPLATE_FILE))
-    # {{date_today}} now uses a genuine known date. A fabricated random date
-    # before employment would misstate when a signed contract was created.
-    effective_date = employee.get("offer_date") or local_today()
+    # Separate employment commencement from the actual offer/signing dates.
+    issue_date = employee.get("offer_date") or local_today()
+    if issue_date > (signed_on or local_today()):
+        raise ValueError("The offer date cannot be after the signature or preparation date.")
+    template_updates = {
+        "This is an employment contract dated {{date_today}}": "This employment contract takes effect on {{start_date}}",
+        "please return a signed and dated copy of this document to me by {{date_today}}.": "please return a signed and dated copy before commencing work, or as soon as possible if employment has already commenced.",
+        "Your employment will commence on {{start_date}}.": "Employment commencement date: {{start_date}}.",
+    }
+    for paragraph in all_paragraphs(doc):
+        replace_in_paragraph(paragraph, template_updates)
     substitutions = {
         "{{position}}": employee["position"],
         "{{pay_rate}}": employee["pay_rate"],
@@ -243,8 +251,8 @@ def build_contract(employee: dict, company: dict, details: dict,
         "{{date_of_birth}}": display_date(details["dob"]),
         "{{dob}}": display_date(details["dob"]),
         "{{start_date}}": display_date(details["start_date"]),
-        "{{date_today}}": display_date(effective_date),
-        "{{offer_date}}": display_date(effective_date),
+        "{{date_today}}": display_date(issue_date),
+        "{{offer_date}}": display_date(issue_date),
         "{{signing_date}}": display_date(signed_on) if signed_on else "",
         "{{employee_dob}}": display_date(details["dob"]),
         "{{employee_date_of_birth}}": display_date(details["dob"]),
