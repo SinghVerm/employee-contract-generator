@@ -51,3 +51,16 @@ Do not upload TFNs, bank details or any documents not requested. Uploads accept 
 - No authenticated audit trail exists of which person actually uploaded a file.
 - A public anonymous upload endpoint needs rate limiting, malware scanning, access protection, and retention/deletion procedures before handling identity documents.
 - Use VEVO where appropriate to verify visa work rights; a file alone is not proof of current eligibility.
+
+## Contract dates and individual hourly rates
+
+The generated contract states the actual employment commencement/effective date from the roster. The offer issue date is the configured `offer_date` (only if genuine), otherwise the current Perth date. The employee signature date remains the actual signing date; never backdate a signature. The separate redundant submission timestamp is no longer printed in the contract.
+
+Each employee needs a verified ordinary casual hourly rate (inclusive of applicable casual loading). There is no default or guessed rate. The app accepts a `pay_rate` column in a **private/local** employees.csv, or a separate untracked employee_pay_rates.csv with columns `name,pay_rate`. On hosted Streamlit, put rates in private app Secrets instead:
+
+```toml
+[employee_pay_rates]
+"Example Employee" = "32.18"
+```
+
+Do not commit employee wages or other payroll information to this public repository, including in the tracked employees.csv. The separate private rates take precedence over the roster column. Verify historical rates for the relevant period, and confirm award minimums and loading before using them. The sample rate is illustrative only. Missing rates block contract submission for that employee. The existing Word template's old fixed rate and date wording are replaced at generation time.

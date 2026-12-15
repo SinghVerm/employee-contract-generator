@@ -10,6 +10,8 @@ The WHS employee-acknowledgement statements are read from WHS_template.docx.
 from __future__ import annotations
 
 import csv
+import re
+from decimal import Decimal
 from datetime import date, datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -34,7 +36,6 @@ from registry import search_employees, validate_employees
 TEMPLATE_FILE = Path("Contract_template.docx")
 WHS_TEMPLATE_FILE = Path("WHS_template.docx")
 DEFAULT_POSITION = "Cleaning Services Employee"
-DEFAULT_PAY_RATE = "$30.35 per hour"
 PERTH = ZoneInfo("Australia/Perth")
 
 COMPANIES = {
@@ -91,7 +92,42 @@ def parse_date(value: str | None) -> date | None:
     raise ValueError(f"Invalid date '{text}'. Use DD/MM/YYYY or YYYY-MM-DD.")
 
 
-def load_people(path: Path) -> list[dict]:
+def format_pay_rate(value) -> str:
+    """Accept a verified ordinary casual hourly rate, not a salary or penalty rate."""
+    text = str(value or "").strip()
+    match = re.fullmatch(r"\$?\s*(\d+(?:\.\d+)?)\s*(?:per hour|/hr|/hour)?", text, re.IGNORECASE)
+    if not match:
+        raise ValueError("Enter a positive ordinary casual hourly pay rate, e.g. 32.18")
+    amount = Decimal(match.group(1))
+    if amount <= 0:
+        raise ValueError("Hourly pay rate must be positive")
+    digits = max(2, -amount.as_tuple().exponent)
+    return "$" + format(amount, f".{digits}f") + " per hour"
+
+
+def private_pay_rates(settings: dict) -> dict[str, str]:
+    """Read rates from Streamlit Secrets or a local, untracked payroll CSV."""
+    rates = {}
+    for name, value in settings.get("employee_pay_rates", {}).items():
+        rates[str(name).strip().casefold()] = format_pay_rate(value)
+    path = Path("employee_pay_rates.csv")
+    if path.exists():
+        with path.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            if not {"name", "pay_rate"}.issubset(reader.fieldnames or []):
+                raise ValueError("employee_pay_rates.csv requires name,pay_rate columns")
+            for row in reader:
+                name = (row.get("name") or "").strip().casefold()
+                value = (row.get("pay_rate") or "").strip()
+                if name and value:
+                    rate = format_pay_rate(value)
+                    if name in rates and rates[name] != rate:
+                        raise ValueError("Conflicting private employee pay rates")
+                    rates[name] = rate
+    return rates
+
+
+def load_people(path: Path, rates: dict[str, str] | None = None) -> list[dict]:
     """Extend the existing registry with start_date and location from CSV.
 
     Existing name,documents files still work. Optional columns: start_date,
@@ -108,6 +144,7 @@ def load_people(path: Path) -> list[dict]:
         normalized.append(row)
     basic = validate_employees(normalized)
     people = []
+    rates = rates or {}
     for person, row in zip(basic, normalized):
         location = row.get("location", "")
         if location:
@@ -119,7 +156,9 @@ def load_people(path: Path) -> list[dict]:
             offer_date=parse_date(row.get("offer_date")),
             location=location,
             position=row.get("position") or DEFAULT_POSITION,
-            pay_rate=row.get("pay_rate") or DEFAULT_PAY_RATE,
+            pay_rate=rates.get(person["name"].casefold()) or (
+                format_pay_rate(row["pay_rate"]) if row.get("pay_rate") else None
+            ),
         )
         people.append(person)
     return people
@@ -135,7 +174,7 @@ def load_settings_and_people():
             raise ValueError("Missing Google Drive secrets")
         if not Path("employees.csv").exists():
             raise ValueError("employees.csv not found")
-        return settings, load_people(Path("employees.csv"))
+        return settings, load_people(Path("employees.csv"), private_pay_rates(settings))
     except Exception as error:
         st.error(f"App configuration problem: {error}")
         st.stop()
@@ -219,18 +258,31 @@ def insert_signature(doc, signature_png: bytes | None, signed_on: date | None):
     if signature_png and not inserted:
         doc.add_paragraph("Employee signature:")
         doc.add_paragraph().add_run().add_picture(BytesIO(signature_png), width=Inches(2.2))
-    if signature_png and signed_on:
-        doc.add_paragraph("Employee declaration: I have read and accept this employment contract.")
-        timestamp = datetime.now(PERTH).strftime("%d/%m/%Y at %I:%M %p AWST")
-        doc.add_paragraph(f"Employee signature submitted on {timestamp}.")
+    if signature_png and signed_on and not inserted:
+        doc.add_paragraph(f"Date signed: {display_date(signed_on)}")
 
 
 def build_contract(employee: dict, company: dict, details: dict,
                    signed_png: bytes | None = None, signed_on: date | None = None) -> bytes:
     doc = Document(str(TEMPLATE_FILE))
-    # {{date_today}} now uses a genuine known date. A fabricated random date
-    # before employment would misstate when a signed contract was created.
-    effective_date = employee.get("offer_date") or local_today()
+    # Keep the employment commencement/effective date separate from the
+    # genuine offer issue and actual employee signature dates.
+    issue_date = employee.get("offer_date") or local_today()
+    if issue_date > (signed_on or local_today()):
+        raise ValueError("The offer date cannot be after the actual signature/preparation date.")
+    if not employee.get("pay_rate"):
+        raise ValueError("Your employer must configure your verified hourly pay rate.")
+    # Upgrade the existing Word template in memory; retain its layout and styles.
+    template_updates = {
+        "This is an employment contract dated {{date_today}}": "This employment contract takes effect on {{start_date}}",
+        "please return a signed and dated copy of this document to me by {{date_today}}.": "please return a signed and dated copy before commencing work, or as soon as possible if employment has already commenced.",
+        "Your current base hourly rate under your industrial instrument is": "Your ordinary casual hourly pay rate is",
+        "$32.18 per hour": "{{pay_rate}}",
+    }
+    for paragraph in all_paragraphs(doc):
+        replace_in_paragraph(paragraph, template_updates)
+    if not any("{{pay_rate}}" in p.text for p in all_paragraphs(doc)):
+        raise ValueError("The contract template has no hourly pay-rate placeholder.")
     substitutions = {
         "{{position}}": employee["position"],
         "{{pay_rate}}": employee["pay_rate"],
@@ -243,8 +295,8 @@ def build_contract(employee: dict, company: dict, details: dict,
         "{{date_of_birth}}": display_date(details["dob"]),
         "{{dob}}": display_date(details["dob"]),
         "{{start_date}}": display_date(details["start_date"]),
-        "{{date_today}}": display_date(effective_date),
-        "{{offer_date}}": display_date(effective_date),
+        "{{date_today}}": display_date(issue_date),
+        "{{offer_date}}": display_date(issue_date),
         "{{signing_date}}": display_date(signed_on) if signed_on else "",
         "{{employee_dob}}": display_date(details["dob"]),
         "{{employee_date_of_birth}}": display_date(details["dob"]),
@@ -381,6 +433,8 @@ with contract_tab:
     else:
         st.write(f"**Employee:** {employee['name']}")
         st.write(f"**Position:** {employee['position']}")
+        if not employee.get("pay_rate"):
+            st.warning("Your employer must confirm your hourly pay rate before this contract can be submitted.")
         if employee["start_date"]:
             start = employee["start_date"]
             st.write(f"**Employment start date:** {display_date(start)}")
@@ -436,7 +490,7 @@ with contract_tab:
             key=f"accepts_{selected}",
         )
         contract_signature = signature_to_png(contract_canvas)
-        contract_ready = bool(details_complete and contract_signature and accepted_contract)
+        contract_ready = bool(details_complete and contract_signature and accepted_contract and employee.get("pay_rate"))
         if details_complete:
             contract_details = {
                 "start_date": start,
